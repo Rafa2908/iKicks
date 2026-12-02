@@ -1,17 +1,12 @@
 import pool from "../config/database.js";
 import { HttpError } from "../utils/httpError.js";
+import { withTransaction } from "../utils/withTransaction.js";
 
 export const addToCart = async (req, res, next) => {
   const { userId } = req.user;
   const { productId, size } = req.body;
 
-  const client = await pool.connect();
-  let inTransaction = false;
-
-  try {
-    await client.query("BEGIN");
-    inTransaction = true;
-
+  const result = await withTransaction(async (client) => {
     const userCart = await client.query(
       `
       SELECT id FROM cart WHERE user_id=$1
@@ -37,7 +32,7 @@ export const addToCart = async (req, res, next) => {
     );
 
     if (product.rowCount === 0) {
-      throw new HttpError(400, "Product size not available");
+      throw new HttpError(404, "Product size not available");
     }
 
     if (product.rows[0].quantity <= 0) {
@@ -69,7 +64,6 @@ export const addToCart = async (req, res, next) => {
         );
 
         await client.query("COMMIT");
-        inTransaction = false;
 
         return res.status(200).json({ message: "Cart updated" });
       }
@@ -83,18 +77,10 @@ export const addToCart = async (req, res, next) => {
       [cartId, sizeId, product.rows[0].price],
     );
 
-    await client.query("COMMIT");
-    inTransaction = false;
-
     return res.status(201).json({ message: "Product added to cart" });
-  } catch (error) {
-    if (inTransaction) {
-      await client.query("ROLLBACK");
-    }
-    return next(error);
-  } finally {
-    client.release();
-  }
+  });
+
+  return res.status(result.status).json({ message: result.message });
 };
 
 export const cartTotal = async (req, res, next) => {
@@ -113,7 +99,7 @@ export const cartTotal = async (req, res, next) => {
     );
 
     if (cart.rowCount === 0) {
-      return res.status(404).json({ message: "Cart is empty" });
+      throw new HttpError(400, "Cart is empty");
     }
 
     return res.status(200).json(cart.rows[0]);
@@ -122,150 +108,97 @@ export const cartTotal = async (req, res, next) => {
   }
 };
 
-export const increaseQuantityInCart = async (req, res, next) => {
+export const increaseQuantityInCart = async (req, res) => {
   const { sizeId } = req.body;
   const { userId } = req.user;
 
-  try {
-    if (!sizeId) {
-      return res.status(400).json({ message: "No data provided" });
-    }
+  const updated = await pool.query(
+    `
+    UPDATE cart_items ci
+    SET quantity = ci.quantity + 1
+    FROM cart c, product_size ps
+    WHERE ci.cart_id = c.id
+      AND c.user_id = $1
+      AND ci.size_id = $2
+      AND ps.id = ci.size_id
+      AND ci.quantity + 1 <= ps.quantity
+    RETURNING ci.quantity
+    `,
+    [userId, sizeId],
+  );
 
-    if (isNaN(Number(sizeId))) {
-      return res.status(400).json({ message: "Invalid data provided" });
-    }
-
-    await pool.query("BEGIN");
-
-    const product = await pool.query(
-      `
-            SELECT quantity FROM product_size
-            WHERE id=$1
-            `,
-      [sizeId],
-    );
-
-    if (product.rowCount === 0) {
-      await pool.query("ROLLBACK");
-      return res.status(404).json({ message: "Product size not found" });
-    }
-
-    const cart = await pool.query(
-      `
-      SELECT id FROM cart WHERE user_id=$1
-      `,
-      [userId],
-    );
-
-    if (cart.rowCount === 0) {
-      await pool.query("ROLLBACK");
-      return res.status(404).json({ message: "Cart not found" });
-    }
-
-    const cartId = cart.rows[0].id;
-
-    const productQuantity = product.rows[0].quantity;
-
-    if (productQuantity === 0) {
-      await pool.query("ROLLBACK");
-      return res.status(400).json({ message: "Product is out of stock" });
-    }
-
-    const cartItem = await pool.query(
-      `
-            SELECT quantity FROM cart_items
-            WHERE cart_id=$1 AND size_id=$2
-            AND cart_id IN (SELECT id FROM cart WHERE user_id=$3)
-            FOR UPDATE
-            `,
-      [cartId, sizeId, userId],
-    );
-
-    if (cartItem.rowCount === 0) {
-      await pool.query("ROLLBACK");
-      return res.status(404).json({ message: "Product is not in cart" });
-    }
-
-    const cartQuantity = cartItem.rows[0].quantity;
-
-    if (cartQuantity + 1 > productQuantity) {
-      await pool.query("ROLLBACK");
-      return res.status(400).json({ message: "Not enough stock available" });
-    }
-
-    await pool.query(
-      `
-            UPDATE cart_items
-            SET quantity=quantity+1
-            WHERE cart_id=$1 AND size_id=$2
-            `,
-      [cartId, sizeId],
-    );
-
-    await pool.query("COMMIT");
-
-    return res.status(200).json({ message: "Cart updated" });
-  } catch (error) {
-    await pool.query("ROLLBACK");
-
-    return next(error);
+  if (updated.rowCount === 1) {
+    return res
+      .status(200)
+      .json({ message: "Cart updated", quantity: updated.rows[0].quantity });
   }
+
+  const diagnosis = await pool.query(
+    `
+    SELECT ps.quantity AS stock, ci.quantity AS in_cart
+    FROM product_size ps
+    LEFT JOIN cart_items ci
+      ON ci.size_id = ps.id
+     AND ci.cart_id = (SELECT id FROM cart WHERE user_id = $1)
+    WHERE ps.id = $2
+    `,
+    [userId, sizeId],
+  );
+
+  if (diagnosis.rowCount === 0) {
+    throw new HttpError(404, "Product size not found");
+  }
+
+  if (diagnosis.rows[0].in_cart === null) {
+    throw new HttpError(404, "Product is not in cart");
+  }
+
+  throw new HttpError(400, "Not enough stock available");
 };
 
-export const decreaseQuantityInCart = async (req, res, next) => {
+export const decreaseQuantityInCart = async (req, res) => {
   const { sizeId } = req.body;
   const { userId } = req.user;
 
-  try {
-    if (!sizeId) {
-      return res.status(400).json({ message: "No data provided" });
-    }
+  const updated = await pool.query(
+    `
+    UPDATE cart_items ci
+    SET quantity = ci.quantity - 1
+    FROM cart c
+    WHERE ci.cart_id = c.id
+      AND c.user_id = $1
+      AND ci.size_id = $2
+      AND ci.quantity > 1
+    RETURNING ci.quantity
+    `,
+    [userId, sizeId],
+  );
 
-    if (isNaN(Number(sizeId))) {
-      return res.status(400).json({ message: "Invalid data provided" });
-    }
-
-    const cart = await pool.query(`SELECT id FROM cart WHERE user_id=$1`, [
-      userId,
-    ]);
-
-    if (cart.rowCount === 0) {
-      return res.status(404).json({ message: "Cart not found" });
-    }
-
-    const cartId = cart.rows[0].id;
-
-    const cartItem = await pool.query(
-      `
-      SELECT quantity FROM cart_items
-      WHERE cart_id=$1 AND size_id=$2
-      `,
-      [cartId, sizeId],
-    );
-
-    if (cartItem.rowCount === 0) {
-      return res.status(404).json({ message: "Product is not in cart" });
-    }
-
-    const cartQuantity = cartItem.rows[0].quantity;
-
-    if (cartQuantity === 1) {
-      await pool.query(
-        `DELETE FROM cart_items WHERE cart_id=$1 AND size_id=$2`,
-        [cartId, sizeId],
-      );
-      return res.status(200).json({ message: "Product removed from cart" });
-    }
-
-    await pool.query(
-      `UPDATE cart_items SET quantity=quantity-1 WHERE cart_id=$1 AND size_id=$2`,
-      [cartId, sizeId],
-    );
-
-    return res.status(200).json({ message: "Cart updated" });
-  } catch (error) {
-    return next(error);
+  if (updated.rowCount === 1) {
+    return res
+      .status(200)
+      .json({ message: "Cart updated", quantity: updated.rows[0].quantity });
   }
+
+  const removed = await pool.query(
+    `
+    DELETE FROM cart_items ci
+    USING cart c
+    WHERE ci.cart_id = c.id
+      AND c.user_id = $1
+      AND ci.size_id = $2
+      AND ci.quantity = 1
+    `,
+    [userId, sizeId],
+  );
+
+  if (removed.rowCount === 1) {
+    return res
+      .status(200)
+      .json({ message: "Product removed from cart", quantity: 0 });
+  }
+
+  throw new HttpError(404, "Product is not in cart");
 };
 
 export const getCartItemsPreview = async (req, res, next) => {

@@ -23,6 +23,10 @@ const addToCartRules = {
   size: [required, positiveNumber],
 };
 
+const updateCartQuantityRule = {
+  sizeId: [required, positiveInt],
+};
+
 const cartRouter = Router();
 
 cartRouter
@@ -36,10 +40,20 @@ cartRouter
 cartRouter.route("/count").get(authMiddleware, getDataLimiter, cartTotal);
 cartRouter
   .route("/increase")
-  .put(authMiddleware, updateDataLimiter, increaseQuantityInCart);
+  .put(
+    authMiddleware,
+    updateDataLimiter,
+    validate(updateCartQuantityRule),
+    asyncHandler(increaseQuantityInCart),
+  );
 cartRouter
   .route("/decrease")
-  .put(authMiddleware, updateDataLimiter, decreaseQuantityInCart);
+  .put(
+    authMiddleware,
+    updateDataLimiter,
+    validate(updateCartQuantityRule),
+    asyncHandler(decreaseQuantityInCart),
+  );
 cartRouter
   .route("/preview")
   .get(authMiddleware, getDataLimiter, getCartItemsPreview);
