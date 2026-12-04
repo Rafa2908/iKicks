@@ -12,138 +12,98 @@ import {
   sendRegistrationConfirmation,
 } from "../emails/email.js";
 import { client } from "../utils/redisClient.js";
+import { HttpError } from "../utils/httpError.js";
 
 export const registerUser = async (req, res, next) => {
   const { firstName, lastName, email, password, confirmPassword } = req.body;
 
-  try {
-    //Empty fields validation || Passed ✅
-    if (!firstName || !lastName || !email || !password || !confirmPassword) {
-      return res.status(400).json({ message: "All fields must be filled out" });
-    }
-
-    //Name regex validation || Passed ✅
-    if (!nameVerification(firstName) || !nameVerification(lastName)) {
-      return res.status(400).json({ message: "Invalid name. Try again" });
-    }
-
-    //Email validation || Passed ✅
-    if (!emailVerification(email)) {
-      return res.status(400).json({ message: "Invalid email" });
-    }
-
-    //Password regex validation || Passed ✅
-    if (!passwordVerification(password)) {
-      return res.status(400).json({
-        message:
-          "Password must be at least 8 characters long, 1 uppercase, 1 lowercase, 1 number, and 1 special character",
-      });
-    }
-
-    //Passwords match validation || Passed ✅
-    if (confirmPassword !== password) {
-      return res.status(400).json({ message: "Passwords do not match" });
-    }
-
-    await pool.query("BEGIN");
-
-    const checkUser = await pool.query(
-      `
-      SELECT email FROM users
-      WHERE email=$1
-      `,
-      [email],
-    );
-
-    //Existing user validation // Passed ✅
-    if (checkUser.rowCount > 0) {
-      await pool.query("ROLLBACK");
-      return res.status(400).json("User already exist");
-    }
-
-    //Hash password after password validation
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    const newUser = await pool.query(
-      `
-      INSERT INTO users(first_name, last_name, email, password)
-      VALUES($1, $2, $3, $4) RETURNING email, id, first_name, role
-      `,
-      [firstName, lastName, email, hashedPassword],
-    );
-
-    await pool.query(
-      `
-      INSERT INTO cart(user_id)
-      VALUES($1)
-      `,
-      [newUser.rows[0].id],
-    );
-
-    if (newUser.rowCount === 0) {
-      await pool.query("ROLLBACK");
-      return res.status(400).json({ message: "Error signing up" });
-    }
-
-    await client.rPush(
-      "queue:email",
-      JSON.stringify({
-        type: "register",
-        to: newUser.rows[0].email,
-        data: { name: newUser.rows[0].first_name },
-      }),
-    );
-
-    const accessToken = jwt.sign(
-      {
-        userId: newUser.rows[0].id,
-        email: newUser.rows[0].email,
-        role: newUser.rows[0].role,
-      },
-      process.env.JWT_ACCESS_SECRET,
-      { expiresIn: "15m" },
-    );
-
-    const refreshToken = jwt.sign(
-      {
-        userId: newUser.rows[0].id,
-        email: newUser.rows[0].email,
-        role: newUser.rows[0].role,
-      },
-      process.env.JWT_REFRESH_SECRET,
-      { expiresIn: "7d" },
-    );
-
-    await client.set(`refresh:${newUser.rows[0].id}`, refreshToken, {
-      EX: 604800,
-    });
-
-    res.cookie("accessToken", accessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      maxAge: 15 * 60 * 1000,
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
-
-    await pool.query("COMMIT");
-
-    return res.status(201).json({
-      message: "Registration successful",
-      userId: newUser.rows[0].id,
-      email: newUser.rows[0].email,
-      role: newUser.rows[0].role,
-    });
-  } catch (error) {
-    await pool.query("ROLLBACK");
-    return next(error);
+  if (confirmPassword !== password) {
+    throw new HttpError(400, "Passwords do not match");
   }
+
+  const hashedPassword = await bcrypt.hash(password, 10);
+
+  const normalizedEmail = email.trim().toLowerCase();
+
+  const result = await pool.query(
+    `
+      WITH new_user as (
+        INSERT INTO users(first_name, last_name, email, password)
+        VALUES($1, $2, $3, $4)
+        ON CONFLICT (email) DO NOTHING
+        RETURNING email, id, first_name, role
+      ), 
+      new_cart AS (
+        INSERT INTO cart (user_id)
+        SELECT id 
+        FROM new_user
+        RETURNING user_id
+      )
+
+      SELECT id, email, first_name, role FROM new_user
+      `,
+    [firstName, lastName, normalizedEmail, hashedPassword],
+  );
+
+  if (result.rowCount === 0) {
+    throw new HttpError(409, "Email already exists");
+  }
+
+  const user = result.rows[0];
+
+  await client.rPush(
+    "queue:email",
+    JSON.stringify({
+      type: "register",
+      to: user.email,
+      data: { name: user.first_name },
+    }),
+  );
+
+  const accessToken = jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      role: user.role,
+    },
+    process.env.JWT_ACCESS_SECRET,
+    { expiresIn: "15m" },
+  );
+
+  const refreshToken = jwt.sign(
+    {
+      userId: user.id,
+      email: user.email,
+      role: user.role,
+    },
+    process.env.JWT_REFRESH_SECRET,
+    { expiresIn: "7d" },
+  );
+
+  await client.set(`refresh:${user.id}`, refreshToken, {
+    EX: 604800,
+  });
+
+  res.cookie("accessToken", accessToken, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+    maxAge: 15 * 60 * 1000,
+  });
+
+  res.cookie("refreshToken", refreshToken, {
+    httpOnly: true,
+    secure: process.env.NODE_ENV === "production",
+    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
+    maxAge: 7 * 24 * 60 * 60 * 1000,
+  });
+
+  return res.status(201).json({
+    message: "Registration successful",
+    userId: user.id,
+    email: user.email,
+    role: user.role,
+  });
 };
 
 export const loginUser = async (req, res, next) => {

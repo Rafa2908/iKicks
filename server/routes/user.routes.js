@@ -25,13 +25,32 @@ import {
   signInLimiter,
   updateDataLimiter,
 } from "../utils/rateLimiter.js";
+import {
+  emailVerification,
+  nameVerification,
+  nonEmptyString,
+  passwordVerification,
+  required,
+  validate,
+} from "../utils/validator.js";
+import { asyncHandler } from "../utils/asyncHandler.js";
 
 const userRouter = Router();
+
+const registerUserRule = {
+  firstName: [required, nonEmptyString, nameVerification],
+  lastName: [required, nonEmptyString, nameVerification],
+  email: [required, nonEmptyString, emailVerification],
+  password: [required, nonEmptyString, passwordVerification],
+  confirmPassword: [required, nonEmptyString, passwordVerification],
+};
 
 userRouter
   .route("/admin")
   .get(authMiddleware, adminDataLimiter, authManager, getAllUsers);
-userRouter.route("/register").post(signInLimiter, registerUser);
+userRouter
+  .route("/register")
+  .post(signInLimiter, validate(registerUserRule), asyncHandler(registerUser));
 userRouter.route("/login").post(signInLimiter, loginUser);
 userRouter.route("/logout").post(authMiddleware, authLimiter, logoutUser);
 userRouter.route("/me").get(authMiddleware, getMe);

@@ -1,5 +1,10 @@
 import { HttpError } from "./httpError.js";
 
+const NAME_REGEX = /^[a-zA-Z\s'-]{2,50}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PASSWORD_REGEX =
+  /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[@$!%*?&])[A-Za-z\d@$!%*?&]{8,}$/;
+
 export const required = (value) =>
   value === undefined || value === null || value === "" ? "is required" : null;
 
@@ -14,6 +19,21 @@ export const positiveNumber = (value) =>
 export const nonEmptyString = (value) =>
   typeof value !== "string" || value.trim() === ""
     ? "must be a non-empty string"
+    : null;
+
+export const nameVerification = (value) =>
+  typeof value !== "string" || value.length > 255 || !NAME_REGEX.test(value)
+    ? "Please provide a valid first name or/and last name"
+    : null;
+
+export const emailVerification = (value) =>
+  typeof value !== "string" || !EMAIL_REGEX.test(value)
+    ? "Please provide a valid email"
+    : null;
+
+export const passwordVerification = (value) =>
+  typeof value !== "string" || value.length < 8 || !PASSWORD_REGEX.test(value)
+    ? "Password must be at least 8 characters long, 1 uppercase, 1 lowercase, 1 number, and 1 special character"
     : null;
 
 export const validate = (rules) => (req, res, next) => {

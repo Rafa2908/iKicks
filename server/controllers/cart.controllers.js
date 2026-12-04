@@ -213,7 +213,7 @@ export const getCartItemsPreview = async (req, res, next) => {
     );
 
     if (cart.rowCount === 0) {
-      return res.status(404).json({ message: "Cart not found" });
+      throw new HttpError(404, "Cart not found");
     }
 
     const cartId = cart.rows[0].id;
@@ -252,7 +252,7 @@ export const getCartItemsPreview = async (req, res, next) => {
     );
 
     if (!cartDetails.rows[0].products) {
-      return res.status(404).json({ message: "Cart is empty" });
+      throw new HttpError(400, "Cart is empty");
     }
 
     return res.status(200).json({
@@ -268,10 +268,6 @@ export const deleteCartItem = async (req, res, next) => {
   const { userId } = req.user;
   const { sizeId } = req.body;
   try {
-    if (!sizeId || isNaN(Number(sizeId))) {
-      return res.status(400).json({ message: "Invalid data provided" });
-    }
-
     const deletedItem = await pool.query(
       `
             DELETE FROM cart_items
@@ -283,7 +279,7 @@ export const deleteCartItem = async (req, res, next) => {
     );
 
     if (deletedItem.rowCount === 0) {
-      return res.status(404).json({ message: "Cart item not found" });
+      throw new HttpError(404, "Cart item not found");
     }
 
     return res.status(200).json({ message: "Product removed from cart" });
@@ -296,26 +292,17 @@ export const clearCart = async (req, res, next) => {
   const { userId } = req.user;
 
   try {
-    const cart = await pool.query(`SELECT id FROM cart WHERE user_id=$1`, [
-      userId,
-    ]);
-
-    if (cart.rowCount === 0) {
-      return res.status(404).json({ message: "Cart not found" });
-    }
-
-    const cartId = cart.rows[0].id;
-
-    const clear = await pool.query(
+    const { rowCount } = await pool.query(
       `
-            DELETE FROM cart_items
-            WHERE cart_id=$1 RETURNING id
-            `,
-      [cartId],
+      DELETE FROM cart_items
+      WHERE cart_id=(SELECT id FROM cart WHERE user_id=$1)
+      RETURNING id
+      `,
+      [userId],
     );
 
-    if (clear.rowCount === 0) {
-      return res.status(404).json({ message: "Cart not found" });
+    if (rowCount === 0) {
+      throw new HttpError(404, "Cart not found");
     }
 
     return res.status(200).json({ message: "Cart cleared" });

@@ -27,6 +27,10 @@ const updateCartQuantityRule = {
   sizeId: [required, positiveInt],
 };
 
+const deleteCartItemRule = {
+  sizeId: [required, positiveInt],
+};
+
 const cartRouter = Router();
 
 cartRouter
@@ -59,7 +63,12 @@ cartRouter
   .get(authMiddleware, getDataLimiter, getCartItemsPreview);
 cartRouter
   .route("/delete")
-  .delete(authMiddleware, updateDataLimiter, deleteCartItem);
+  .delete(
+    authMiddleware,
+    updateDataLimiter,
+    validate(deleteCartItemRule),
+    deleteCartItem,
+  );
 
 cartRouter.route("/clear").delete(authMiddleware, updateDataLimiter, clearCart);
 
