@@ -1,20 +1,27 @@
-import pool from "../config/database.js";
-import "dotenv/config";
-import {
-  emailVerification,
-  nameVerification,
-  passwordVerification,
-} from "../utils/regex.js";
+import { randomInt } from "node:crypto";
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
-import {
-  sendPasswordResetCode,
-  sendRegistrationConfirmation,
-} from "../emails/email.js";
+import pool from "../config/database.js";
 import { client } from "../utils/redisClient.js";
 import { HttpError } from "../utils/httpError.js";
+import { withTransaction } from "../utils/withTransaction.js";
+import { authCookieOptions, issueAuthTokens } from "../utils/authTokens.js";
 
-export const registerUser = async (req, res, next) => {
+const RESET_CODE_TTL_MS = 15 * 60 * 1000;
+const PROFILE_CACHE_TTL_SECONDS = 3600;
+
+// Used when the email doesn't exist so login takes the same time either way
+// (otherwise the faster response reveals which emails are registered).
+const DUMMY_HASH = await bcrypt.hash("dummy-password-for-timing", 10);
+
+const profileKey = (userId) => `user:${userId}:profile`;
+
+// Postgres error code for a UNIQUE constraint violation.
+const UNIQUE_VIOLATION = "23505";
+
+// Email arrives trimmed + lowercased from validate (see user.routes.js).
+
+export const registerUser = async (req, res) => {
   const { firstName, lastName, email, password, confirmPassword } = req.body;
 
   if (confirmPassword !== password) {
@@ -23,26 +30,21 @@ export const registerUser = async (req, res, next) => {
 
   const hashedPassword = await bcrypt.hash(password, 10);
 
-  const normalizedEmail = email.trim().toLowerCase();
-
   const result = await pool.query(
     `
-      WITH new_user as (
+      WITH new_user AS (
         INSERT INTO users(first_name, last_name, email, password)
         VALUES($1, $2, $3, $4)
         ON CONFLICT (email) DO NOTHING
-        RETURNING email, id, first_name, role
-      ), 
+        RETURNING id, email, first_name, role
+      ),
       new_cart AS (
         INSERT INTO cart (user_id)
-        SELECT id 
-        FROM new_user
-        RETURNING user_id
+        SELECT id FROM new_user
       )
-
       SELECT id, email, first_name, role FROM new_user
-      `,
-    [firstName, lastName, normalizedEmail, hashedPassword],
+    `,
+    [firstName, lastName, email, hashedPassword],
   );
 
   if (result.rowCount === 0) {
@@ -60,43 +62,7 @@ export const registerUser = async (req, res, next) => {
     }),
   );
 
-  const accessToken = jwt.sign(
-    {
-      userId: user.id,
-      email: user.email,
-      role: user.role,
-    },
-    process.env.JWT_ACCESS_SECRET,
-    { expiresIn: "15m" },
-  );
-
-  const refreshToken = jwt.sign(
-    {
-      userId: user.id,
-      email: user.email,
-      role: user.role,
-    },
-    process.env.JWT_REFRESH_SECRET,
-    { expiresIn: "7d" },
-  );
-
-  await client.set(`refresh:${user.id}`, refreshToken, {
-    EX: 604800,
-  });
-
-  res.cookie("accessToken", accessToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-    maxAge: 15 * 60 * 1000,
-  });
-
-  res.cookie("refreshToken", refreshToken, {
-    httpOnly: true,
-    secure: process.env.NODE_ENV === "production",
-    sameSite: process.env.NODE_ENV === "production" ? "none" : "lax",
-    maxAge: 7 * 24 * 60 * 60 * 1000,
-  });
+  await issueAuthTokens(res, user);
 
   return res.status(201).json({
     message: "Registration successful",
@@ -106,469 +72,300 @@ export const registerUser = async (req, res, next) => {
   });
 };
 
-export const loginUser = async (req, res, next) => {
+export const loginUser = async (req, res) => {
   const { email, password } = req.body;
 
-  try {
-    //Input fields validation || Passed ✅
-    if (!email || !password) {
-      return res.status(400).json({ message: "All fields must be completed" });
-    }
-
-    //Valid email validation || Passed ✅
-    if (!emailVerification(email)) {
-      return res.status(400).json({ message: "Invalid credentials" });
-    }
-
-    //Query user data
-    const potentialUser = await pool.query(
-      `
-      SELECT id, first_name, last_name, email, password, role 
+  const { rows } = await pool.query(
+    `
+      SELECT id, first_name, last_name, email, password, role
       FROM users
       WHERE email=$1
-      `,
-      [email],
-    );
+    `,
+    [email],
+  );
 
-    //Check if user exists
-    if (potentialUser.rowCount === 0) {
-      return res.status(400).json({ message: "Invalid credentials" });
-    }
+  const user = rows[0];
 
-    //Decrypt password to compare with password input by user
-    const hashedPassword = await bcrypt.compare(
-      password,
-      potentialUser.rows[0].password,
-    );
+  // Always run bcrypt, even when the user doesn't exist (timing).
+  const passwordMatches = await bcrypt.compare(
+    password,
+    user ? user.password : DUMMY_HASH,
+  );
 
-    //Password match validation || Passed ✅
-    if (!hashedPassword) {
-      return res.status(400).json({ message: "Invalid credentials" });
-    }
-
-    //Save user data in token upon successful authentication
-    const accessToken = jwt.sign(
-      {
-        userId: potentialUser.rows[0].id,
-        email: potentialUser.rows[0].email,
-        role: potentialUser.rows[0].role,
-      },
-      process.env.JWT_ACCESS_SECRET,
-      { expiresIn: "15m" },
-    );
-
-    const refreshToken = jwt.sign(
-      {
-        userId: potentialUser.rows[0].id,
-        email: potentialUser.rows[0].email,
-        role: potentialUser.rows[0].role,
-      },
-      process.env.JWT_REFRESH_SECRET,
-      { expiresIn: "7d" },
-    );
-
-    const userData = {
-      id: potentialUser.rows[0].id,
-      email: potentialUser.rows[0].email,
-      role: potentialUser.rows[0].role,
-      first_name: potentialUser.rows[0].first_name,
-      last_name: potentialUser.rows[0].last_name,
-    };
-
-    const key = `user:${potentialUser.rows[0].id}:profile`;
-
-    await client.set(key, JSON.stringify(userData), { EX: 3600 });
-
-    await client.set(`refresh:${potentialUser.rows[0].id}`, refreshToken, {
-      EX: 604800,
-    });
-
-    res.cookie("accessToken", accessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV ? "none" : "lax",
-      maxAge: 15 * 60 * 1000,
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV ? "none" : "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
-
-    return res.status(200).json({
-      message: "Logged in successfully",
-    });
-  } catch (error) {
-    return next(error);
+  if (!user || !passwordMatches) {
+    throw new HttpError(401, "Invalid credentials");
   }
+
+  await issueAuthTokens(res, user);
+
+  const profile = {
+    id: user.id,
+    email: user.email,
+    role: user.role,
+    first_name: user.first_name,
+    last_name: user.last_name,
+  };
+
+  await client.set(profileKey(user.id), JSON.stringify(profile), {
+    EX: PROFILE_CACHE_TTL_SECONDS,
+  });
+
+  return res.status(200).json({ message: "Logged in successfully" });
 };
 
-export const logoutUser = async (req, res, next) => {
+export const logoutUser = async (req, res) => {
   const { userId } = req.user;
 
-  try {
-    await client.del(`refresh:${userId}`);
-    res.clearCookie("accessToken");
-    res.clearCookie("refreshToken");
+  await client.del(`refresh:${userId}`);
+  res.clearCookie("accessToken");
+  res.clearCookie("refreshToken");
 
-    return res.status(200).json({ message: "Logout successfully" });
-  } catch (error) {
-    return next(error);
-  }
+  return res.status(200).json({ message: "Logout successfully" });
 };
-export const getMe = async (req, res, next) => {
-  if (!req.user) {
-    return res.status(401).json({ message: "Not authorized." });
-  }
+
+export const getMe = async (req, res) => {
   const { userId } = req.user;
 
-  try {
-    const key = `user:${userId}:profile`;
+  const cache = await client.get(profileKey(userId));
 
-    const cache = await client.get(key);
-
-    if (cache) {
-      return res.status(200).json(JSON.parse(cache));
-    }
-
-    const user = await pool.query(
-      `SELECT id, first_name, last_name, email, role FROM users WHERE id=$1`,
-      [userId],
-    );
-
-    if (user.rowCount === 0) {
-      return res.status(404).json({ message: "User not found" });
-    }
-
-    await client.set(key, JSON.stringify(user.rows[0]), { EX: 3600 });
-
-    return res.status(200).json(user.rows[0]);
-  } catch (error) {
-    return next(error);
+  if (cache) {
+    return res.status(200).json(JSON.parse(cache));
   }
+
+  const user = await pool.query(
+    `SELECT id, first_name, last_name, email, role FROM users WHERE id=$1`,
+    [userId],
+  );
+
+  if (user.rowCount === 0) {
+    throw new HttpError(404, "User not found");
+  }
+
+  await client.set(profileKey(userId), JSON.stringify(user.rows[0]), {
+    EX: PROFILE_CACHE_TTL_SECONDS,
+  });
+
+  return res.status(200).json(user.rows[0]);
 };
 
-export const getAllUsers = async (req, res, next) => {
-  try {
-    const users = await pool.query(`
+export const getAllUsers = async (req, res) => {
+  const users = await pool.query(`
     SELECT email, first_name, last_name, role
     FROM users
-    `);
+  `);
 
-    if (users.rowCount === 0)
-      return res.status(404).json({ message: "Data not available" });
-
-    return res.status(200).json(users.rows);
-  } catch (error) {
-    return next(error);
-  }
+  // An empty list is a valid answer, not a "not found".
+  return res.status(200).json(users.rows);
 };
 
-export const updateUserInfo = async (req, res, next) => {
+export const updateUserInfo = async (req, res) => {
   const { userId } = req.user;
   const { firstName, lastName, email } = req.body;
 
+  let result;
+
   try {
-    if (!firstName || !lastName || !email)
-      return res.status(404).json({ message: "All fields must be filled out" });
-
-    if (!emailVerification(email)) {
-      return res.status(400).json({ message: "Invalid email provided" });
-    }
-
-    const update = await pool.query(
+    result = await pool.query(
       `
-      UPDATE users
-      SET first_name=$1, last_name=$2, email=$3
-      WHERE id=$4
-      RETURNING id
+        UPDATE users
+        SET first_name=$1, last_name=$2, email=$3
+        WHERE id=$4
+        RETURNING id, email, role
       `,
       [firstName, lastName, email, userId],
     );
-
-    if (update.rowCount === 0) {
-      return res.status(400).json({ message: "Error updating profile" });
-    }
-
-    const key = `user:${userId}:profile`;
-
-    await client.del(key);
-
-    return res.status(200).json({ message: "Profile updated successfully" });
   } catch (error) {
-    return next(error);
+    if (error.code === UNIQUE_VIOLATION) {
+      throw new HttpError(409, "Email already in use");
+    }
+    throw error;
   }
+
+  if (result.rowCount === 0) {
+    throw new HttpError(404, "User not found");
+  }
+
+  await client.del(profileKey(userId));
+
+  // The tokens carry the email, so re-issue them with the new one.
+  await issueAuthTokens(res, result.rows[0]);
+
+  return res.status(200).json({ message: "Profile updated successfully" });
 };
 
-export const activateUserAccount = async (req, res, next) => {
+export const activateUserAccount = async (req, res) => {
   const { userId } = req.user;
 
-  try {
-    const update = await pool.query(
-      `
-      UPDATE users SET is_active=true WHERE id=$1 RETURNING id
-       `,
-      [userId],
-    );
+  const update = await pool.query(
+    `UPDATE users SET is_active=true WHERE id=$1 RETURNING id`,
+    [userId],
+  );
 
-    if (update.rowCount === 0) {
-      return res
-        .status(400)
-        .json({ message: "Error activating account. Try again" });
-    }
-
-    return res.status(200).json({ message: "Account activated successfully" });
-  } catch (error) {
-    return next(error);
+  if (update.rowCount === 0) {
+    throw new HttpError(404, "User not found");
   }
+
+  return res.status(200).json({ message: "Account activated successfully" });
 };
 
-export const deactivateUserAccount = async (req, res, next) => {
+export const deactivateUserAccount = async (req, res) => {
   const { userId } = req.user;
 
-  try {
-    const update = await pool.query(
-      `
-      UPDATE users SET is_active=false WHERE id=$1 RETURNING id
-       `,
-      [userId],
+  const update = await pool.query(
+    `UPDATE users SET is_active=false WHERE id=$1 RETURNING id`,
+    [userId],
+  );
+
+  if (update.rowCount === 0) {
+    throw new HttpError(
+      400,
+      "Error deactivating account. Please contact customer support",
     );
-
-    if (update.rowCount === 0) {
-      return res
-        .status(400)
-        .json({ message: "Error deactivating account. Try again" });
-    }
-
-    return res
-      .status(200)
-      .json({ message: "Account deactivated successfully" });
-  } catch (error) {
-    return next(error);
   }
+
+  return res.status(200).json({ message: "Account deactivated successfully" });
 };
 
-export const generateCode = async (req, res, next) => {
+// ─── Password reset ───────────────────────────────────────────────────────
+// 1. get-code:    email            -> code emailed (same answer either way)
+// 2. verify-code: email + code     -> resetToken cookie
+// 3. reset:       resetToken + pwd -> password changed, logged in
+
+const GENERIC_CODE_MESSAGE =
+  "If an account exists for this email, a code has been sent";
+
+export const generateCode = async (req, res) => {
   const { email } = req.body;
 
-  try {
-    if (!email) {
-      return res.status(404).json({ message: "Field must be filled out" });
-    }
+  const code = randomInt(100000, 1000000).toString();
+  const hashedCode = await bcrypt.hash(code, 10);
+  const expiration = new Date(Date.now() + RESET_CODE_TTL_MS);
 
-    if (!emailVerification(email)) {
-      return res.status(404).json({ message: "Invalid email" });
-    }
+  // Transaction: replace any previous code atomically. No network calls here.
+  const userExists = await withTransaction(async (db) => {
+    const user = await db.query(`SELECT id FROM users WHERE email=$1`, [
+      email,
+    ]);
 
-    const user = await pool.query(
-      `
-      SELECT id FROM users WHERE email=$1
-      `,
-      [email],
-    );
-
-    if (user.rowCount === 0) {
-      return res.status(404).json("Unable to proceed with request");
-    }
+    if (user.rowCount === 0) return false;
 
     const userId = user.rows[0].id;
 
-    if (user.rowCount > 0) {
-      await pool.query(`DELETE FROM password_reset WHERE user_id=$1`, [userId]);
+    await db.query(`DELETE FROM password_reset WHERE user_id=$1`, [userId]);
 
-      const code = Math.floor(100000 + Math.random() * 900000).toString();
-      const expiration = new Date(Date.now() + 15 * 60 * 1000);
-
-      const hashedCode = await bcrypt.hash(code, 10);
-
-      await pool.query(
-        `
-      INSERT INTO password_reset(user_id, reset_code, code_expiration)
-      VALUES($1, $2, $3)
-      `,
-        [userId, hashedCode, expiration],
-      );
-
-      await client.rPush(
-        "queue:email",
-        JSON.stringify({
-          type: "password",
-          to: email,
-          data: { tempCode: code },
-        }),
-      );
-    }
-
-    return res
-      .status(200)
-      .json({ message: "Temporary code sent", userId: userId });
-  } catch (error) {
-    return next(error);
-  }
-};
-
-export const verifyCode = async (req, res, next) => {
-  const { userId, resetCode } = req.body;
-
-  try {
-    if (!userId || !resetCode) {
-      return res.status(400).json({ message: "Data not provided" });
-    }
-
-    const user = await pool.query(
+    await db.query(
       `
-      SELECT pr.reset_code, pr.code_expiration, u.email 
-      FROM password_reset pr
-      JOIN users u 
-      ON pr.user_id=u.id 
-      WHERE pr.user_id=$1
+        INSERT INTO password_reset(user_id, reset_code, code_expiration)
+        VALUES($1, $2, $3)
       `,
-      [userId],
+      [userId, hashedCode, expiration],
     );
 
-    if (user.rowCount === 0) {
-      return res.status(400).json({ message: "Invalid data" });
-    }
+    return true;
+  });
 
-    const date = new Date();
-    const expiration = user.rows[0].code_expiration;
-    const userData = user.rows[0];
-
-    if (date > expiration) {
-      await pool.query(`DELETE FROM password_reset WHERE user_id=$1`, [userId]);
-      return res
-        .status(400)
-        .json({ message: "Code expired. Please request new code." });
-    }
-
-    const isValid = await bcrypt.compare(resetCode, userData.reset_code);
-
-    if (!isValid) {
-      return res.status(400).json({ message: "Invalid temporary code" });
-    }
-
-    const resetToken = jwt.sign(
-      { email: userData.email, purpose: "password-reset" },
-      process.env.JWT_ACCESS_SECRET,
-      { expiresIn: "15m" },
+  if (userExists) {
+    await client.rPush(
+      "queue:email",
+      JSON.stringify({
+        type: "password",
+        to: email,
+        data: { tempCode: code },
+      }),
     );
-
-    res.cookie("resetToken", resetToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV ? "none" : "lax",
-      maxAge: 15 * 60 * 1000,
-    });
-
-    return res.status(200).json({ message: "Code verified" });
-  } catch (error) {
-    return next(error);
   }
+
+  // Same response whether or not the email exists (no account enumeration).
+  return res.status(200).json({ message: GENERIC_CODE_MESSAGE });
 };
 
-export const resetPassword = async (req, res, next) => {
+export const verifyCode = async (req, res) => {
+  const { email, resetCode } = req.body;
+
+  const { rows } = await pool.query(
+    `
+      SELECT pr.user_id, pr.reset_code, pr.code_expiration
+      FROM password_reset pr
+      JOIN users u ON pr.user_id = u.id
+      WHERE u.email=$1
+    `,
+    [email],
+  );
+
+  const resetRequest = rows[0];
+
+  if (!resetRequest) {
+    throw new HttpError(400, "Invalid or expired code");
+  }
+
+  if (new Date() > resetRequest.code_expiration) {
+    await pool.query(`DELETE FROM password_reset WHERE user_id=$1`, [
+      resetRequest.user_id,
+    ]);
+    throw new HttpError(400, "Code expired. Please request a new code.");
+  }
+
+  const isValid = await bcrypt.compare(resetCode, resetRequest.reset_code);
+
+  if (!isValid) {
+    throw new HttpError(400, "Invalid or expired code");
+  }
+
+  const resetToken = jwt.sign(
+    { email, purpose: "password-reset" },
+    process.env.JWT_ACCESS_SECRET,
+    { expiresIn: "15m" },
+  );
+
+  res.cookie("resetToken", resetToken, authCookieOptions(RESET_CODE_TTL_MS));
+
+  return res.status(200).json({ message: "Code verified" });
+};
+
+export const resetPassword = async (req, res) => {
   const { resetToken } = req.cookies;
   const { newPassword, confirmPassword } = req.body;
 
+  let decoded;
+
   try {
-    const decoded = jwt.verify(resetToken, process.env.JWT_ACCESS_SECRET);
+    decoded = jwt.verify(resetToken, process.env.JWT_ACCESS_SECRET);
+  } catch {
+    throw new HttpError(401, "Reset session expired. Please start again.");
+  }
 
-    if (!decoded) {
-      return res.status(401).json({ message: "Not authorized" });
-    }
+  // A normal access token is signed with the same secret: reject it.
+  if (decoded.purpose !== "password-reset") {
+    throw new HttpError(401, "Not authorized");
+  }
 
-    const email = decoded.email;
+  if (newPassword !== confirmPassword) {
+    throw new HttpError(400, "Passwords do not match");
+  }
 
-    if (!newPassword || !confirmPassword) {
-      return res.status(400).json({ message: "All fields must be filled out" });
-    }
+  const hashedPassword = await bcrypt.hash(newPassword, 10);
 
-    if (!passwordVerification(newPassword)) {
-      return res.status(400).json({
-        message:
-          "Password must be at least 8 characters long, 1 uppercase, 1 lowercase, 1 number, and 1 special character ",
-      });
-    }
-
-    if (newPassword !== confirmPassword) {
-      return res.status(400).json({ message: "Passwords do not match" });
-    }
-
-    const hashedPassword = await bcrypt.hash(newPassword, 10);
-
-    await pool.query("BEGIN");
-
-    const update = await pool.query(
-      `
-      UPDATE users SET password=$1 WHERE email=$2 RETURNING id
-      `,
-      [hashedPassword, email],
+  const user = await withTransaction(async (db) => {
+    const update = await db.query(
+      `UPDATE users SET password=$1 WHERE email=$2 RETURNING id, email, role`,
+      [hashedPassword, decoded.email],
     );
 
     if (update.rowCount === 0) {
-      await pool.query("ROLLBACK");
-      return res.status(400).json({ message: "Error resetting password" });
+      throw new HttpError(404, "User not found");
     }
 
-    await pool.query(
-      `
-      DELETE FROM password_reset WHERE user_id=$1
-      `,
-      [update.rows[0].id],
-    );
+    await db.query(`DELETE FROM password_reset WHERE user_id=$1`, [
+      update.rows[0].id,
+    ]);
 
-    res.clearCookie("resetToken");
+    return update.rows[0];
+  });
 
-    const user = await pool.query(
-      `SELECT id, email, role FROM users WHERE email=$1`,
-      [email],
-    );
+  res.clearCookie("resetToken");
 
-    const accessToken = jwt.sign(
-      {
-        userId: user.rows[0].id,
-        email: user.rows[0].email,
-        role: user.rows[0].role,
-      },
-      process.env.JWT_ACCESS_SECRET,
-      { expiresIn: "15m" },
-    );
+  // Overwrites refresh:<id>, so any old session's refresh token stops working.
+  await issueAuthTokens(res, user);
 
-    const refreshToken = jwt.sign(
-      {
-        userId: user.rows[0].id,
-        email: user.rows[0].email,
-        role: user.rows[0].role,
-      },
-      process.env.JWT_REFRESH_SECRET,
-      { expiresIn: "7d" },
-    );
-
-    await pool.query("COMMIT");
-
-    await client.set(`refresh:${user.rows[0].id}`, refreshToken, {
-      EX: 604800,
-    });
-
-    res.cookie("accessToken", accessToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV ? "none" : "lax",
-      maxAge: 15 * 60 * 1000,
-    });
-
-    res.cookie("refreshToken", refreshToken, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      sameSite: process.env.NODE_ENV ? "none" : "lax",
-      maxAge: 7 * 24 * 60 * 60 * 1000,
-    });
-
-    return res.status(200).json({ message: "Password reset successfully" });
-  } catch (error) {
-    await pool.query("ROLLBACK");
-    return next(error);
-  }
+  return res.status(200).json({ message: "Password reset successfully" });
 };

@@ -11,7 +11,6 @@ const ResetPassword = () => {
   const navigate = useNavigate();
 
   const [step, setStep] = useState("email");
-  const [userId, setUserId] = useState(null);
   const [email, setEmail] = useState("");
   const [code, setCode] = useState(["", "", "", "", "", ""]);
   const [passwords, setPasswords] = useState({
@@ -36,11 +35,7 @@ const ResetPassword = () => {
       return;
     }
     setLoading(true);
-    const res = await generateCode(email);
-    if (res) {
-      setUserId(res?.userId);
-    }
-    console.log(res);
+    await generateCode(email);
 
     setTimeout(() => {
       setLoading(false);
@@ -96,7 +91,7 @@ const ResetPassword = () => {
     }
     setLoading(true);
     const userData = {
-      userId: Number(userId),
+      email,
       resetCode: code.join(""),
     };
     const res = await verifyCode(userData);
